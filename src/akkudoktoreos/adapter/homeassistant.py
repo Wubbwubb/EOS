@@ -3,11 +3,21 @@
 import asyncio
 import threading
 import time
-from typing import Any, Callable, NamedTuple, Optional, TypeVar, Union
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    NamedTuple,
+    Optional,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import requests
 from loguru import logger
-from pydantic import Field, PrivateAttr, computed_field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 from urllib3.exceptions import ConnectTimeoutError
 
 from akkudoktoreos.adapter.adapterabc import AdapterProvider
@@ -22,6 +32,7 @@ from akkudoktoreos.config.homeassistantaccess import (
 )
 from akkudoktoreos.core.coreabc import documentation_mode, get_adapter
 from akkudoktoreos.core.ems import EnergyManagementStage
+from akkudoktoreos.core.pydantic import PydanticBaseModel
 from akkudoktoreos.utils.datetimeutil import to_datetime
 
 HOMEASSISTANT_ENTITY_ID_PREFIX = "sensor.eos_"
@@ -132,6 +143,49 @@ def _convert_config_value(
         return value
 
 
+def _is_number_setting(config: PydanticBaseModel, config_key: str) -> bool:
+    """Whether a configuration setting is declared as numeric and not boolean.
+
+    Args:
+        config: The EOS configuration.
+        config_key: The slash-separated path to the setting.
+
+    Returns:
+        Whether the setting accepts an integer or float value, excluding booleans.
+    """
+    try:
+        current = config.get_nested_value(config_key)
+        if isinstance(current, bool):
+            return False
+        if isinstance(current, (int, float)):
+            return True
+
+        keys = config_key.strip("/").split("/")
+        for index in range(len(keys) - 1, -1, -1):
+            ancestor_path = "/".join(keys[:index])
+            ancestor = config if index == 0 else config.get_nested_value(ancestor_path)
+            if not isinstance(ancestor, BaseModel):
+                continue
+
+            setting_types = PydanticBaseModel._get_key_types(type(ancestor), keys[index])
+            unwrapped_types: list[Any] = []
+            for setting_type in setting_types:
+                while get_origin(setting_type) is Annotated:
+                    setting_type = get_args(setting_type)[0]
+                unwrapped_types.append(setting_type)
+            if any(setting_type is bool for setting_type in unwrapped_types):
+                return False
+            return any(
+                isinstance(setting_type, type)
+                and setting_type is not bool
+                and issubclass(setting_type, (int, float))
+                for setting_type in unwrapped_types
+            )
+    except Exception:
+        return False
+    return False
+
+
 class HomeAssistantUnreachable(RuntimeError):
     """Home Assistant did not answer: the remaining requests of a stage are not sent."""
 
@@ -177,7 +231,8 @@ class HomeAssistantAdapterCommonSettings(HomeAssistantAccessSettings):
                 "The config key has to be given by a ‘/’-separated path\n"
                 "e.g. devices/batteries/battery1/profile_adjustment/nominal_capacity_wh\n"
                 "Devices are addressed by their device_id. The setting must exist.\n"
-                "For settings in W, Wh, kW or kWh, the unit of the entity is converted, e.g. from kW to W."
+                "For settings in W, Wh, kW or kWh, the unit of the entity is converted, e.g. from kW to W.\n"
+                "A setting that is a number does not accept a state such as on or off."
             ),
             "examples": [
                 {
@@ -810,6 +865,8 @@ class HomeAssistantAdapter(AdapterProvider):
                         self.config.get_nested_value(config_key)
                     except (AttributeError, IndexError, KeyError) as e:
                         raise ValueError(f"not an existing setting: {e}") from e
+                    if isinstance(value, bool) and _is_number_setting(self.config, config_key):
+                        raise ValueError(f"state '{state}' is not a number")
                     value = _convert_config_value(config_key, entity_id, value, unit)
                     self.config.set_nested_value(config_key, value)
                 except HomeAssistantUnreachable:
